@@ -9,6 +9,7 @@ import pefile
 
 ROOT = Path(__file__).resolve().parent
 BIN = Path(os.environ.get("ARAVIS_BIN", r"C:\msys64\ucrt64\bin"))
+OUTPUT = Path(os.environ["LOCALAPPDATA"]) / "ImperxViewerBuild"
 SYSTEM = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
 
 def collect(stage):
@@ -42,6 +43,11 @@ def collect(stage):
 def main():
     if sys.platform != "win32" or sys.maxsize <= 2**32:
         raise RuntimeError("Run using 64-bit Windows Python.")
+    OUTPUT.mkdir(parents=True, exist_ok=True)
+    # Invalidate the previous build marker before starting.
+    marker = OUTPUT / "build_ready.txt"
+    marker.unlink(missing_ok=True)
+    dist = Path(tempfile.mkdtemp(prefix="dist-", dir=OUTPUT))
     # Use a unique local temporary directory, outside the OneDrive project.
     # A previous locked staging folder no longer prevents a new build.
     with tempfile.TemporaryDirectory(prefix="ImperxViewer-build-", ignore_cleanup_errors=True) as temp:
@@ -53,10 +59,11 @@ def main():
                 "--exclude-module", "PyQt5", "--exclude-module", "PyQt6",
                 "--workpath", str(work / "pyinstaller"),
                 "--specpath", str(work),
-                "--distpath", str(ROOT / "dist"),
+                "--distpath", str(dist),
                 "--add-data", f"{stage};aravis", str(ROOT / "main.py")]
         subprocess.run(args, cwd=work, check=True)
-    print("Application built: dist/ImperxViewer/ImperxViewer.exe")
+    marker.write_text(str(dist / "ImperxViewer"), encoding="utf-8")
+    print(f"Application built: {dist / 'ImperxViewer' / 'ImperxViewer.exe'}")
 
 if __name__ == "__main__":
     main()
