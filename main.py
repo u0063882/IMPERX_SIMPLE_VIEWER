@@ -1,4 +1,4 @@
-"""Aravis 0.8 / Windows PySide6 viewer v0.7 (Mono8 only).
+"""Aravis 0.8 / Windows PySide6 viewer v0.8 (Mono12 preferred, Mono8 fallback).
 Run from VS Code with camera_viewer interpreter. Q/Escape closes preview.
 No camera settings are saved to nonvolatile memory.
 """
@@ -6,13 +6,15 @@ import ctypes as C
 import os
 from pathlib import Path
 import time
+import io
+import cv2
 from datetime import datetime
 import numpy as np
 import tifffile
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, QStandardPaths, QSettings
 from PySide6.QtGui import QImage, QPixmap, QShortcut, QKeySequence, QPainter, QColor
-from PySide6.QtWidgets import QApplication, QWidget, QLabel, QPushButton, QVBoxLayout, QHBoxLayout, QSizePolicy, QSlider, QSpinBox, QGroupBox, QFormLayout, QCheckBox, QFileDialog, QMessageBox
+from PySide6.QtWidgets import QApplication, QWidget, QLabel, QPushButton, QVBoxLayout, QHBoxLayout, QSizePolicy, QSlider, QSpinBox, QGroupBox, QFormLayout, QCheckBox, QFileDialog, QMessageBox, QLineEdit, QComboBox
 
 BIN = Path(os.environ.get("ARAVIS_BIN", r"C:\msys64\ucrt64\bin"))
 CAMERA = b"Imperx, inc.-GEV_B1620M-440433"
@@ -77,9 +79,30 @@ def main():
             if not cam:
                 raise RuntimeError("Camera not found")
             checked(packet, cam, 1500)
-            for name, value in [(b"AcquisitionMode", b"Continuous"), (b"TriggerMode", b"Off"), (b"PixelFormat", b"Mono8")]:
+            for name, value in [(b"AcquisitionMode", b"Continuous"), (b"TriggerMode", b"Off")]:
                 if checked(get_string, cam, name) != value:
                     checked(set_string, cam, name, value)
+            for pixel_format, bits in ((b"Mono12", 12), (b"Mono10", 10), (b"Mono8", 8)):
+                try:
+                    checked(set_string, cam, b"PixelFormat", pixel_format)
+                    if checked(get_string, cam, b"PixelFormat") == pixel_format:
+                        break
+                except Exception as exc:
+                    print(f"{pixel_format.decode()}: {exc}", flush=True)
+            else:
+                raise RuntimeError("No supported monochrome pixel format")
+            full_scale = (1 << bits) - 1
+            bytes_per_pixel = 1 if bits == 8 else 2
+            # GVSP pixel byte order is independent of register byte order.
+            # Read the stream-specific flag on this legacy camera.
+            big_endian = False
+            if bits > 8:
+                try:
+                    big_endian = bool(checked(get_bool, cam, b"GevSCPSBigEndian"))
+                except Exception as exc:
+                    print(f"Pixel byte order unavailable; assuming little endian: {exc}", flush=True)
+            dtype = np.dtype("u1" if bits == 8 else (">u2" if big_endian else "<u2"))
+            print(f"Pixel format: {pixel_format.decode()}, dtype: {dtype}", flush=True)
             size = checked(payload, cam)
             print(f"Payload: {size} bytes; packet size requested: 1500", flush=True)
             stream = checked(create, cam, None, None)
@@ -95,7 +118,7 @@ def main():
             print("Acquisition started. Q/Escape to stop.", flush=True)
             app = QApplication.instance() or QApplication([])
             window = QWidget()
-            window.setWindowTitle("Imperx Simple Viewer v0.7")
+            window.setWindowTitle("Imperx Simple Viewer v0.8")
             window.resize(1050, 850)
             preview = QLabel("Waiting for image...")
             preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -144,6 +167,7 @@ def main():
             histogram.setMinimumHeight(100)
             histogram.setMaximumHeight(100)
             quality_layout.addWidget(histogram)
+            quality_layout.addWidget(QLabel(f"Acquisition: {pixel_format.decode()} | storage: uint{bytes_per_pixel*8}"))
             saturation = QLabel("Saturated pixels: —")
             highlight = QCheckBox("Highlight saturated pixels in red")
             quality_layout.addWidget(saturation)
@@ -154,12 +178,13 @@ def main():
                 if last_frame is None:
                     return
                 h, w = last_frame.shape
+                display = (last_frame.astype(np.uint32) * 255 // full_scale).astype(np.uint8)
                 if highlight.isChecked():
-                    rgb = np.repeat(last_frame[:, :, None], 3, axis=2)
-                    rgb[last_frame == 255] = (255, 0, 0)
+                    rgb = np.repeat(display[:, :, None], 3, axis=2)
+                    rgb[last_frame == full_scale] = (255, 0, 0)
                     image = QImage(rgb.tobytes(), w, h, 3*w, QImage.Format.Format_RGB888).copy()
                 else:
-                    image = QImage(last_frame.tobytes(), w, h, w, QImage.Format.Format_Grayscale8).copy()
+                    image = QImage(display.tobytes(), w, h, w, QImage.Format.Format_Grayscale8).copy()
                 preview.setPixmap(QPixmap.fromImage(image).scaled(
                     preview.size(), Qt.AspectRatioMode.KeepAspectRatio,
                     Qt.TransformationMode.SmoothTransformation))
@@ -167,8 +192,8 @@ def main():
             def render_histogram():
                 if last_frame is None:
                     return
-                counts = np.bincount(last_frame.ravel(), minlength=256)
-                saturation.setText(f"Saturated pixels (255): {100*counts[255]/last_frame.size:.2f}%")
+                counts = np.bincount((last_frame.astype(np.uint32) * 255 // full_scale).ravel(), minlength=256)
+                saturation.setText(f"Saturated pixels ({full_scale}): {100*np.count_nonzero(last_frame == full_scale)/last_frame.size:.2f}%")
                 w, h = max(320, histogram.width()), 100
                 canvas = QPixmap(w, h)
                 canvas.fill(QColor("#20252b"))
@@ -185,35 +210,95 @@ def main():
                     painter.setPen(QColor("#dddddd"))
                     painter.drawLine(left, bottom, right, bottom)
                     painter.drawText(left, h-3, "0")
-                    painter.drawText(w//2-10, h-3, "128")
-                    painter.drawText(right-24, h-3, "255")
+                    painter.drawText(w//2-10, h-3, str((full_scale+1)//2))
+                    painter.drawText(right-38, h-3, str(full_scale))
                 finally:
                     painter.end()
                 histogram.setPixmap(canvas)
 
+            settings = QSettings("ImperxSimpleViewer", "Viewer")
+            downloads = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation)
+            default_folder = Path(downloads) if downloads else Path.home() / "Downloads"
+            remembered = Path(str(settings.value("save_folder", str(default_folder))))
+            save_folder = remembered if remembered.is_dir() else default_folder
+            save_group = QGroupBox("Image saving")
+            save_form = QFormLayout(save_group)
+            layout.insertWidget(layout.count()-1, save_group)
+            folder_label = QLineEdit(str(save_folder))
+            folder_label.setReadOnly(True)
+            browse = QPushButton("Browse...")
+            folder_row = QHBoxLayout()
+            folder_row.addWidget(folder_label, 1)
+            folder_row.addWidget(browse)
+            save_form.addRow("Folder", folder_row)
+            name_edit = QLineEdit()
+            name_edit.setPlaceholderText("Automatic date/time filename")
+            save_form.addRow("Filename (optional)", name_edit)
+            file_format = QComboBox()
+            file_format.addItems(["PNG (.png)", "TIFF (.tif)"])
+            save_form.addRow("Format", file_format)
+            save_status = QLabel("Existing images are never overwritten.")
+            save_status.setWordWrap(True)
+            save_form.addRow(save_status)
+
+            def choose_folder():
+                nonlocal save_folder
+                chosen = QFileDialog.getExistingDirectory(window, "Choose image saving folder", str(save_folder))
+                if chosen:
+                    save_folder = Path(chosen)
+                    folder_label.setText(str(save_folder))
+                    settings.setValue("save_folder", str(save_folder))
+
+            browse.clicked.connect(choose_folder)
+
             def save_image():
                 if last_frame is None:
                     return
-                # Freeze the selected frame before opening the modal dialog.
                 frame = last_frame.copy()
-                suggested = "Imperx_" + datetime.now().strftime("%Y%m%d_%H%M%S") + ".png"
-                filename, selected = QFileDialog.getSaveFileName(
-                    window, "Save original image", suggested,
-                    "PNG image (*.png);;TIFF image (*.tif *.tiff)")
-                if not filename:
+                suffix = ".png" if file_format.currentIndex() == 0 else ".tif"
+                stem = name_edit.text().strip()
+                if not stem:
+                    stem = "Imperx_" + datetime.now().strftime("%Y%m%d_%H%M%S")
+                if Path(stem).suffix.lower() in (".png", ".tif", ".tiff"):
+                    stem = stem.rsplit(".", 1)[0]
+                reserved = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
+                reserved.update(prefix + str(k) for prefix in ("COM", "LPT") for k in range(1, 10))
+                if (not stem or stem in (".", "..") or stem.endswith((".", " "))
+                        or any(ch in stem for ch in '<>:"/\\|?*')
+                        or any(ord(ch) < 32 for ch in stem)
+                        or stem.split(".")[0].upper() in reserved):
+                    QMessageBox.warning(window, "Invalid filename", "Enter a valid filename without a folder path.")
                     return
-                path = Path(filename)
-                if path.suffix.lower() not in (".png", ".tif", ".tiff"):
-                    path = path.with_suffix(".tif" if selected.startswith("TIFF") else ".png")
                 try:
-                    if path.suffix.lower() in (".tif", ".tiff"):
-                        tifffile.imwrite(path, frame, photometric="minisblack")
+                    save_folder.mkdir(parents=True, exist_ok=True)
+                    # Preserve native sample values, including all 12 bits.
+                    if suffix == ".tif":
+                        encoded = io.BytesIO()
+                        tifffile.imwrite(encoded, frame, photometric="minisblack")
+                        contents = encoded.getvalue()
                     else:
-                        h, w = frame.shape
-                        image = QImage(frame.tobytes(), w, h, w, QImage.Format.Format_Grayscale8).copy()
-                        if not image.save(str(path), "PNG"):
+                        ok, encoded = cv2.imencode(".png", frame)
+                        if not ok:
                             raise IOError("PNG writer failed")
-                    print(f"Saved {path}", flush=True)
+                        contents = encoded.tobytes()
+                    index = 0
+                    while True:
+                        tail = "" if index == 0 else f"_{index:03d}"
+                        path = save_folder / (stem + tail + suffix)
+                        try:
+                            output = path.open("xb")
+                        except FileExistsError:
+                            index += 1
+                            continue
+                        try:
+                            with output:
+                                output.write(contents)
+                        except Exception:
+                            path.unlink(missing_ok=True)
+                            raise
+                        break
+                    save_status.setText(f"Saved: {path.name}")
+                    print(f"Saved {path} ({frame.dtype}, range {frame.min()}–{frame.max()})", flush=True)
                 except Exception as exc:
                     QMessageBox.critical(window, "Save failed", str(exc))
 
@@ -390,10 +475,12 @@ def main():
                                 w, h = width(buf), height(buf)
                                 n = C.c_size_t()
                                 ptr = data(buf, C.byref(n))
-                                if not ptr or n.value != w*h:
-                                    raise RuntimeError("Unexpected Mono8 payload")
+                                if not ptr or n.value != w*h*bytes_per_pixel:
+                                    raise RuntimeError(f"Unexpected {pixel_format.decode()} payload: {n.value} bytes")
                                 raw = C.string_at(ptr, n.value)
-                                latest = np.frombuffer(raw, dtype=np.uint8).reshape(h, w)
+                                latest = np.frombuffer(raw, dtype=dtype).reshape(h, w).astype(np.uint8 if bits == 8 else np.uint16, copy=False)
+                                if int(latest.max()) > full_scale:
+                                    raise RuntimeError("Pixel values exceed format range; verify camera pixel byte order / bit shift")
                                 count += 1
                                 total += 1
                             else:
