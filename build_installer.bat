@@ -19,10 +19,18 @@ exit /b 1
 
 :found
 echo Using "%ISCC%"
-if not exist "dist\ImperxViewer\ImperxViewer.exe" (
-    echo Run build_exe.bat first.
+set "OUTPUT=%LOCALAPPDATA%\ImperxViewerBuild"
+set "APPDIR="
+if exist "%OUTPUT%\build_ready.txt" set /p APPDIR=<"%OUTPUT%\build_ready.txt"
+if not defined APPDIR (
+    echo No successful executable build. Run python build_exe.py first.
     exit /b 1
 )
-"%ISCC%" ImperxViewer.iss
+if not exist "%APPDIR%\ImperxViewer.exe" (
+    echo Executable missing. Run python build_exe.py first.
+    exit /b 1
+)
+if not exist "%OUTPUT%\installer" mkdir "%OUTPUT%\installer"
+"%ISCC%" "/DAppSource=%APPDIR%" "/O%OUTPUT%\installer" ImperxViewer.iss
 if errorlevel 1 exit /b 1
-echo Installer built: installer\ImperxViewer_Setup.exe
+echo Installer built: "%OUTPUT%\installer\ImperxViewer_Setup.exe"
