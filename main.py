@@ -1,4 +1,4 @@
-"""Aravis 0.8 / Windows PySide6 viewer v0.5 (Mono8 only).
+"""Aravis 0.8 / Windows PySide6 viewer v0.6 (Mono8 only).
 Run from VS Code with camera_viewer interpreter. Q/Escape closes preview.
 No camera settings are saved to nonvolatile memory.
 """
@@ -92,7 +92,7 @@ def main():
             print("Acquisition started. Q/Escape to stop.", flush=True)
             app = QApplication.instance() or QApplication([])
             window = QWidget()
-            window.setWindowTitle("Imperx Simple Viewer v0.5")
+            window.setWindowTitle("Imperx Simple Viewer v0.6")
             window.resize(1050, 850)
             preview = QLabel("Waiting for image...")
             preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -123,6 +123,8 @@ def main():
             row.addWidget(slider, 1)
             row.addWidget(spin)
             form.addRow("Exposure time", row)
+            auto = QCheckBox("Auto exposure")
+            form.addRow(auto)
             actual_label = QLabel("Actual exposure: reading...")
             feedback = QLabel("")
             feedback.setWordWrap(True)
@@ -145,8 +147,13 @@ def main():
 
             def refresh_actual():
                 try:
-                    actual = read(b"CurrentExposure")
+                    actual = read(b"CurrentAecExposure" if checked(get_bool, cam, b"AecEnable") else b"CurrentExposure")
                     actual_label.setText(f"Actual exposure: {actual/1000:.2f} ms")
+                    if auto.isChecked():
+                        for widget in (slider, spin):
+                            widget.blockSignals(True)
+                            widget.setValue(max(1, min(100, round(actual/1000))))
+                            widget.blockSignals(False)
                 except Exception as exc:
                     actual_label.setText(f"Exposure readback unavailable: {exc}")
 
@@ -157,41 +164,54 @@ def main():
                         break
                     push(stream, buf)
 
-            def configure_exposure(target):
-                # BOBCAT exposure and frame period are in microseconds.
-                if checked(get_bool, cam, b"AecEnable"):
-                    checked(set_bool, cam, b"AecEnable", 0)
+            def configure_exposure(target, automatic=False):
+                # The tested BOBCAT registers use microseconds.
+                checked(set_bool, cam, b"AecEnable", 0)
                 if checked(get_string, cam, b"ExposureMode") != b"Timed":
                     checked(set_string, cam, b"ExposureMode", b"Timed")
-                # Restore natural frame timing for short exposures when possible.
-                # Lower exposure before shortening an existing frame period.
+                # Use 100 ms as the nominal frame period. Extend only
+                # when exposure plus camera overhead needs more time.
+                required = 100000 if automatic else target
+                old_lo, old_hi = bounds(b"ExposureTimeRaw")
+                safe = max(old_lo, min(old_hi, target, read(b"MaxExposure"), 1000))
+                write(b"ExposureTimeRaw", safe)
+                if checked(get_bool, cam, b"ConstantFrameRate"):
+                    checked(set_bool, cam, b"ConstantFrameRate", 0)
+                checked(set_bool, cam, b"ProgFrameTimeEnable", 1)
+                lo, hi = bounds(b"ProgFrameTimeAbs")
+                period = max(lo, 100000)
+                for _ in range(6):
+                    if period > hi:
+                        raise RuntimeError("Requested exposure exceeds camera frame-period limit")
+                    write(b"ProgFrameTimeAbs", period)
+                    limit = min(bounds(b"ExposureTimeRaw")[1], read(b"MaxExposure"))
+                    if required <= limit:
+                        break
+                    period += max(1000, required - limit + 1000)
+                else:
+                    raise RuntimeError(f"Camera exposure limit remains {limit/1000:.2f} ms")
                 lo, hi = bounds(b"ExposureTimeRaw")
-                if lo <= target <= hi and target <= read(b"MaxExposure"):
-                    write(b"ExposureTimeRaw", target)
-                if checked(get_bool, cam, b"ProgFrameTimeEnable"):
-                    checked(set_bool, cam, b"ProgFrameTimeEnable", 0)
-                limit = min(bounds(b"ExposureTimeRaw")[1], read(b"MaxExposure"))
-                if target > limit:
-                    # Add headroom for the shutter/frame timing overhead.
-                    if checked(get_bool, cam, b"ConstantFrameRate"):
-                        checked(set_bool, cam, b"ConstantFrameRate", 0)
-                    checked(set_bool, cam, b"ProgFrameTimeEnable", 1)
-                    lo, hi = bounds(b"ProgFrameTimeAbs")
-                    period = max(lo, target + 5000)
-                    for _ in range(5):
-                        if period > hi:
-                            raise RuntimeError("Requested exposure exceeds camera frame-period limit")
-                        write(b"ProgFrameTimeAbs", period)
-                        limit = min(bounds(b"ExposureTimeRaw")[1], read(b"MaxExposure"))
-                        if target <= limit:
-                            break
-                        period += max(5000, target - limit + 1000)
-                    else:
-                        raise RuntimeError(f"Camera exposure limit remains {limit/1000:.2f} ms")
-                lo, hi = bounds(b"ExposureTimeRaw")
-                if not lo <= target <= hi:
-                    raise RuntimeError(f"Camera exposure bounds: {lo/1000:.2f}–{hi/1000:.2f} ms")
+                if not lo <= target <= min(hi, limit):
+                    raise RuntimeError(f"Camera exposure limit: {limit/1000:.2f} ms")
                 write(b"ExposureTimeRaw", target)
+                if automatic:
+                    # Only exposure is automatic; retain the existing manual gain.
+                    checked(set_bool, cam, b"AgcEnable", 0)
+                    amin, amax = bounds(b"AecMin")
+                    bmin, bmax = bounds(b"AecMax")
+                    low = max(1000, lo, amin)
+                    high = min(100000, limit, bmax)
+                    if low > min(amax, high) or high < bmin:
+                        raise RuntimeError("Camera cannot support requested auto exposure bounds")
+                    # Set limits in an order that avoids crossing the old bounds.
+                    if low > read(b"AecMax"):
+                        write(b"AecMax", high)
+                        write(b"AecMin", low)
+                    else:
+                        write(b"AecMin", low)
+                        write(b"AecMax", high)
+                    checked(set_bool, cam, b"AecEnable", 1)
+                print(f"Frame period={read(b'ProgFrameTimeAbs')} us; max exposure={limit} us; auto={automatic}", flush=True)
                 return read(b"ExposureTimeRaw")
 
             def apply_exposure():
@@ -206,8 +226,8 @@ def main():
                         checked(stop, cam)
                         started = False
                         drain()
-                    actual = configure_exposure(target)
-                    feedback.setText(f"Requested {target/1000:g} ms; register {actual/1000:.2f} ms")
+                    actual = configure_exposure(target, auto.isChecked())
+                    feedback.setText("Auto exposure enabled" if auto.isChecked() else f"Requested {target/1000:g} ms; register {actual/1000:.2f} ms")
                     print(f"Exposure requested={target} us, register={actual} us, max={read(b'MaxExposure')} us", flush=True)
                 except Exception as exc:
                     feedback.setText(f"Exposure change failed: {exc}")
@@ -226,6 +246,15 @@ def main():
                             feedback.setText(f"Could not restart: {exc}")
                             start_button.setEnabled(True)
                             stop_button.setEnabled(False)
+                    try:
+                        enabled = bool(checked(get_bool, cam, b"AecEnable"))
+                        auto.blockSignals(True)
+                        auto.setChecked(enabled)
+                        auto.blockSignals(False)
+                        slider.setEnabled(not enabled)
+                        spin.setEnabled(not enabled)
+                    except Exception as exc:
+                        print(exc, flush=True)
                     refresh_actual()
 
             def change(value, other):
@@ -243,6 +272,12 @@ def main():
             slider.valueChanged.connect(lambda value: change(value, spin))
             spin.valueChanged.connect(lambda value: change(value, slider))
             pending.timeout.connect(apply_exposure)
+            def toggle_auto(enabled):
+                pending.stop()
+                slider.setEnabled(not enabled)
+                spin.setEnabled(not enabled)
+                apply_exposure()
+            auto.toggled.connect(toggle_auto)
             read_timer = QTimer(window)
             read_timer.timeout.connect(refresh_actual)
             read_timer.start(500)
@@ -336,6 +371,8 @@ def main():
             app.aboutToQuit.connect(read_timer.stop)
             window.show()
             timer.start(20)
+            # Apply nominal 10 Hz timing immediately on launch.
+            QTimer.singleShot(0, apply_exposure)
             app.exec()
             timer.stop()
         finally:
