@@ -1,10 +1,11 @@
-"""Aravis 0.8 / Windows PySide6 viewer v0.9 (Mono12 preferred, Mono8 fallback).
+"""Aravis 0.8 / Windows PySide6 viewer v0.9.1 (Mono12 preferred, Mono8 fallback).
 Run from VS Code with camera_viewer interpreter. Q/Escape closes preview.
 No camera settings are saved to nonvolatile memory.
 """
 import ctypes as C
 import os
 import sys
+import logging
 from pathlib import Path
 import time
 import io
@@ -15,11 +16,11 @@ import tifffile
 
 from PySide6.QtCore import Qt, QTimer, QStandardPaths, QSettings
 from PySide6.QtGui import QImage, QPixmap, QShortcut, QKeySequence, QPainter, QColor
-from PySide6.QtWidgets import QApplication, QWidget, QLabel, QPushButton, QVBoxLayout, QHBoxLayout, QSizePolicy, QSlider, QSpinBox, QGroupBox, QFormLayout, QCheckBox, QFileDialog, QMessageBox, QLineEdit, QComboBox
+from PySide6.QtWidgets import QApplication, QWidget, QLabel, QPushButton, QVBoxLayout, QHBoxLayout, QSizePolicy, QSlider, QSpinBox, QGroupBox, QFormLayout, QCheckBox, QFileDialog, QMessageBox, QLineEdit, QComboBox, QInputDialog
 
 BIN = (Path(sys._MEIPASS) / "aravis" if getattr(sys, "frozen", False)
        else Path(os.environ.get("ARAVIS_BIN", r"C:\msys64\ucrt64\bin")))
-CAMERA = b"Imperx, inc.-GEV_B1620M-440433"
+LOG_PATH = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "ImperxViewer" / "viewer.log"
 P = C.c_void_p
 I = C.c_int
 U = C.c_uint
@@ -36,6 +37,7 @@ def bind(lib, name, result, *args):
     return f
 
 def main():
+    app = QApplication.instance() or QApplication([])
     dll_dir = os.add_dll_directory(str(BIN))
     try:
         arv = C.CDLL(str(BIN / "libaravis-0.8-0.dll"))
@@ -54,6 +56,52 @@ def main():
                     free_error(err)
             return result
         new = bind(arv, "arv_camera_new", P, S, E)
+        update_devices = bind(arv, "arv_update_device_list", None)
+        get_count = bind(arv, "arv_get_n_devices", U)
+        get_id = bind(arv, "arv_get_device_id", S, U)
+        get_vendor = bind(arv, "arv_get_device_vendor", S, U)
+        get_address = bind(arv, "arv_get_device_address", S, U)
+
+        def connect_camera():
+            while True:
+                try:
+                    devices = []
+                    for attempt in range(3):
+                        update_devices()
+                        devices = []
+                        for i in range(get_count()):
+                            identifier = get_id(i)
+                            vendor = (get_vendor(i) or b"").decode(errors="replace")
+                            address = (get_address(i) or b"").decode(errors="replace")
+                            logging.info("Discovery: id=%r vendor=%s address=%s", identifier, vendor, address)
+                            if identifier and "imperx" in vendor.lower():
+                                devices.append((bytes(identifier), address))
+                        if devices:
+                            break
+                        time.sleep(0.35)
+                    if not devices:
+                        raise RuntimeError("No Imperx camera detected.")
+                    if len(devices) > 1:
+                        labels = [f"{identifier.decode(errors='replace')} ({address})" for identifier, address in devices]
+                        choice, ok = QInputDialog.getItem(None, "Select camera", "Detected Imperx cameras:", labels, 0, False)
+                        if not ok:
+                            return None, None
+                        identifier, address = devices[labels.index(choice)]
+                    else:
+                        identifier, address = devices[0]
+                    camera = checked(new, identifier)
+                    if not camera:
+                        raise RuntimeError("Camera could not be opened.")
+                    logging.info("Connected to %r at %s", identifier, address)
+                    return camera, identifier.decode(errors="replace")
+                except Exception as exc:
+                    logging.exception("Camera connection failed")
+                    answer = QMessageBox.warning(None, "Camera not connected",
+                        f"{exc}\n\nCheck camera power, Ethernet, IP configuration and firewall. Close other camera applications.\n\nDiagnostic log: {LOG_PATH}",
+                        QMessageBox.StandardButton.Retry | QMessageBox.StandardButton.Cancel,
+                        QMessageBox.StandardButton.Retry)
+                    if answer != QMessageBox.StandardButton.Retry:
+                        return None, None
         packet = bind(arv, "arv_camera_gv_set_packet_size", None, P, I, E)
         set_string = bind(arv, "arv_camera_set_string", None, P, S, S, E)
         get_string = bind(arv, "arv_camera_get_string", S, P, S, E)
@@ -77,9 +125,9 @@ def main():
         started = False
         try:
             print("Opening camera...", flush=True)
-            cam = checked(new, CAMERA)
+            cam, camera_name = connect_camera()
             if not cam:
-                raise RuntimeError("Camera not found")
+                return False
             checked(packet, cam, 1500)
             for name, value in [(b"AcquisitionMode", b"Continuous"), (b"TriggerMode", b"Off")]:
                 if checked(get_string, cam, name) != value:
@@ -118,9 +166,8 @@ def main():
             checked(start, cam)
             started = True
             print("Acquisition started. Q/Escape to stop.", flush=True)
-            app = QApplication.instance() or QApplication([])
             window = QWidget()
-            window.setWindowTitle("Imperx Simple Viewer v0.9")
+            window.setWindowTitle("Imperx Simple Viewer v0.9.1")
             window.resize(1050, 850)
             preview = QLabel("Waiting for image...")
             preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -130,13 +177,17 @@ def main():
             start_button = QPushButton("Start")
             stop_button = QPushButton("Stop")
             close_button = QPushButton("Close")
+            reconnect_button = QPushButton("Reconnect")
+            reconnect_requested = False
             save_button = QPushButton("Save image")
             save_button.setEnabled(False)
             start_button.setEnabled(False)
             buttons = QHBoxLayout()
-            for button in (start_button, stop_button, save_button, close_button):
+            for button in (start_button, stop_button, save_button, reconnect_button, close_button):
                 buttons.addWidget(button)
             layout = QVBoxLayout(window)
+            connection_status = QLabel(f"Connected: {camera_name}")
+            layout.addWidget(connection_status)
             layout.addWidget(preview, 1)
             layout.addWidget(info)
             layout.addLayout(buttons)
@@ -462,8 +513,10 @@ def main():
             t0 = time.monotonic()
             count = failures = total = 0
 
+            last_received = time.monotonic()
+
             def tick():
-                nonlocal count, failures, total, t0, last_frame, last_histogram
+                nonlocal count, failures, total, t0, last_frame, last_histogram, last_received
                 try:
                     # Short timeout keeps Qt responsive. Drain up to 8 buffers
                     # per tick, rendering only the newest complete frame.
@@ -490,6 +543,8 @@ def main():
                         finally:
                             push(stream, buf)
                     if latest is not None:
+                        last_received = time.monotonic()
+                        connection_status.setText(f"Streaming: {camera_name}")
                         last_frame = latest
                         save_button.setEnabled(True)
                         render_frame()
@@ -497,6 +552,8 @@ def main():
                         if now - last_histogram >= 0.25:
                             render_histogram()
                             last_histogram = now
+                    if time.monotonic() - last_received > 3:
+                        connection_status.setText("No frames received — check Ethernet/firewall or reconnect")
                     elapsed = time.monotonic() - t0
                     if elapsed >= 2:
                         info.setText(f"Received FPS: {count/elapsed:.2f} | Failed buffers: {failures} | Frames: {total}")
@@ -504,8 +561,9 @@ def main():
                         t0 = time.monotonic()
                 except Exception as exc:
                     timer.stop()
+                    connection_status.setText("Streaming error — reconnect camera")
                     info.setText(str(exc))
-                    print(exc, flush=True)
+                    logging.exception("Streaming error")
 
             def pause():
                 nonlocal started
@@ -514,6 +572,7 @@ def main():
                     if started:
                         checked(stop, cam)
                         started = False
+                    connection_status.setText(f"Connected (stopped): {camera_name}")
                     info.setText("Stopped")
                     start_button.setEnabled(True)
                     stop_button.setEnabled(False)
@@ -545,6 +604,11 @@ def main():
             start_button.clicked.connect(resume)
             stop_button.clicked.connect(pause)
             close_button.clicked.connect(window.close)
+            def reconnect():
+                nonlocal reconnect_requested
+                reconnect_requested = True
+                window.close()
+            reconnect_button.clicked.connect(reconnect)
             shortcuts = [QShortcut(QKeySequence(key), window) for key in ("Escape", "Q")]
             for shortcut in shortcuts:
                 shortcut.activated.connect(window.close)
@@ -557,10 +621,18 @@ def main():
             QTimer.singleShot(0, apply_exposure)
             app.exec()
             timer.stop()
+            pending.stop()
+            read_timer.stop()
+            window.deleteLater()
+            app.processEvents()
+            return reconnect_requested
         finally:
             try:
                 if started:
-                    checked(stop, cam)
+                    try:
+                        checked(stop, cam)
+                    except Exception:
+                        logging.exception("Camera stop failed during cleanup")
             finally:
                 if stream:
                     unref(stream)
@@ -570,4 +642,25 @@ def main():
         dll_dir.close()
 
 if __name__ == "__main__":
-    main()
+    LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(filename=str(LOG_PATH), level=logging.INFO,
+                        format="%(asctime)s %(levelname)s %(message)s", encoding="utf-8")
+    logging.info("Viewer v0.9.1 startup; DLL directory: %s", BIN)
+    if sys.stdout is None or sys.stderr is None:
+        class LogStream:
+            def write(self, text):
+                if text.strip():
+                    logging.info("%s", text.strip())
+            def flush(self):
+                pass
+        if sys.stdout is None:
+            sys.stdout = LogStream()
+        if sys.stderr is None:
+            sys.stderr = LogStream()
+    app = QApplication.instance() or QApplication([])
+    try:
+        while main():
+            logging.info("Reconnection requested")
+    except Exception as exc:
+        logging.exception("Viewer failed")
+        QMessageBox.critical(None, "Imperx Viewer", f"{exc}\n\nDiagnostic log: {LOG_PATH}")
