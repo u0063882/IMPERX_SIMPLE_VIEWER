@@ -1,4 +1,4 @@
-"""Aravis 0.8 / Windows PySide6 viewer v0.6 (Mono8 only).
+"""Aravis 0.8 / Windows PySide6 viewer v0.7 (Mono8 only).
 Run from VS Code with camera_viewer interpreter. Q/Escape closes preview.
 No camera settings are saved to nonvolatile memory.
 """
@@ -6,10 +6,13 @@ import ctypes as C
 import os
 from pathlib import Path
 import time
+from datetime import datetime
+import numpy as np
+import tifffile
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QImage, QPixmap, QShortcut, QKeySequence
-from PySide6.QtWidgets import QApplication, QWidget, QLabel, QPushButton, QVBoxLayout, QHBoxLayout, QSizePolicy, QSlider, QSpinBox, QGroupBox, QFormLayout, QCheckBox
+from PySide6.QtGui import QImage, QPixmap, QShortcut, QKeySequence, QPainter, QColor
+from PySide6.QtWidgets import QApplication, QWidget, QLabel, QPushButton, QVBoxLayout, QHBoxLayout, QSizePolicy, QSlider, QSpinBox, QGroupBox, QFormLayout, QCheckBox, QFileDialog, QMessageBox
 
 BIN = Path(os.environ.get("ARAVIS_BIN", r"C:\msys64\ucrt64\bin"))
 CAMERA = b"Imperx, inc.-GEV_B1620M-440433"
@@ -92,7 +95,7 @@ def main():
             print("Acquisition started. Q/Escape to stop.", flush=True)
             app = QApplication.instance() or QApplication([])
             window = QWidget()
-            window.setWindowTitle("Imperx Simple Viewer v0.6")
+            window.setWindowTitle("Imperx Simple Viewer v0.7")
             window.resize(1050, 850)
             preview = QLabel("Waiting for image...")
             preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -102,9 +105,11 @@ def main():
             start_button = QPushButton("Start")
             stop_button = QPushButton("Stop")
             close_button = QPushButton("Close")
+            save_button = QPushButton("Save image")
+            save_button.setEnabled(False)
             start_button.setEnabled(False)
             buttons = QHBoxLayout()
-            for button in (start_button, stop_button, close_button):
+            for button in (start_button, stop_button, save_button, close_button):
                 buttons.addWidget(button)
             layout = QVBoxLayout(window)
             layout.addWidget(preview, 1)
@@ -130,6 +135,90 @@ def main():
             feedback.setWordWrap(True)
             form.addRow(actual_label)
             form.addRow(feedback)
+            # Keep original full-resolution data separate from preview overlays.
+            last_frame = None
+            quality = QGroupBox("Image quality")
+            quality_layout = QVBoxLayout(quality)
+            layout.insertWidget(1, quality)
+            histogram = QLabel()
+            histogram.setMinimumHeight(100)
+            histogram.setMaximumHeight(100)
+            quality_layout.addWidget(histogram)
+            saturation = QLabel("Saturated pixels: —")
+            highlight = QCheckBox("Highlight saturated pixels in red")
+            quality_layout.addWidget(saturation)
+            quality_layout.addWidget(highlight)
+            last_histogram = 0.0
+
+            def render_frame():
+                if last_frame is None:
+                    return
+                h, w = last_frame.shape
+                if highlight.isChecked():
+                    rgb = np.repeat(last_frame[:, :, None], 3, axis=2)
+                    rgb[last_frame == 255] = (255, 0, 0)
+                    image = QImage(rgb.tobytes(), w, h, 3*w, QImage.Format.Format_RGB888).copy()
+                else:
+                    image = QImage(last_frame.tobytes(), w, h, w, QImage.Format.Format_Grayscale8).copy()
+                preview.setPixmap(QPixmap.fromImage(image).scaled(
+                    preview.size(), Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation))
+
+            def render_histogram():
+                if last_frame is None:
+                    return
+                counts = np.bincount(last_frame.ravel(), minlength=256)
+                saturation.setText(f"Saturated pixels (255): {100*counts[255]/last_frame.size:.2f}%")
+                w, h = max(320, histogram.width()), 100
+                canvas = QPixmap(w, h)
+                canvas.fill(QColor("#20252b"))
+                painter = QPainter(canvas)
+                try:
+                    maximum = max(1, int(counts.max()))
+                    left, right, bottom = 8, w-8, h-19
+                    for k, n in enumerate(counts):
+                        x1 = left + k*(right-left)//256
+                        x2 = left + (k+1)*(right-left)//256
+                        bar = round((bottom-5)*int(n)/maximum)
+                        painter.fillRect(x1, bottom-bar, max(1,x2-x1), bar,
+                                         QColor("#ef5350" if k == 255 else "#c5cbd2"))
+                    painter.setPen(QColor("#dddddd"))
+                    painter.drawLine(left, bottom, right, bottom)
+                    painter.drawText(left, h-3, "0")
+                    painter.drawText(w//2-10, h-3, "128")
+                    painter.drawText(right-24, h-3, "255")
+                finally:
+                    painter.end()
+                histogram.setPixmap(canvas)
+
+            def save_image():
+                if last_frame is None:
+                    return
+                # Freeze the selected frame before opening the modal dialog.
+                frame = last_frame.copy()
+                suggested = "Imperx_" + datetime.now().strftime("%Y%m%d_%H%M%S") + ".png"
+                filename, selected = QFileDialog.getSaveFileName(
+                    window, "Save original image", suggested,
+                    "PNG image (*.png);;TIFF image (*.tif *.tiff)")
+                if not filename:
+                    return
+                path = Path(filename)
+                if path.suffix.lower() not in (".png", ".tif", ".tiff"):
+                    path = path.with_suffix(".tif" if selected.startswith("TIFF") else ".png")
+                try:
+                    if path.suffix.lower() in (".tif", ".tiff"):
+                        tifffile.imwrite(path, frame, photometric="minisblack")
+                    else:
+                        h, w = frame.shape
+                        image = QImage(frame.tobytes(), w, h, w, QImage.Format.Format_Grayscale8).copy()
+                        if not image.save(str(path), "PNG"):
+                            raise IOError("PNG writer failed")
+                    print(f"Saved {path}", flush=True)
+                except Exception as exc:
+                    QMessageBox.critical(window, "Save failed", str(exc))
+
+            highlight.toggled.connect(lambda _: render_frame())
+            save_button.clicked.connect(save_image)
             pending = QTimer(window)
             pending.setSingleShot(True)
             pending.setInterval(180)
@@ -287,7 +376,7 @@ def main():
             count = failures = total = 0
 
             def tick():
-                nonlocal count, failures, total, t0
+                nonlocal count, failures, total, t0, last_frame, last_histogram
                 try:
                     # Short timeout keeps Qt responsive. Drain up to 8 buffers
                     # per tick, rendering only the newest complete frame.
@@ -304,7 +393,7 @@ def main():
                                 if not ptr or n.value != w*h:
                                     raise RuntimeError("Unexpected Mono8 payload")
                                 raw = C.string_at(ptr, n.value)
-                                latest = QImage(raw, w, h, w, QImage.Format.Format_Grayscale8).copy()
+                                latest = np.frombuffer(raw, dtype=np.uint8).reshape(h, w)
                                 count += 1
                                 total += 1
                             else:
@@ -312,9 +401,13 @@ def main():
                         finally:
                             push(stream, buf)
                     if latest is not None:
-                        preview.setPixmap(QPixmap.fromImage(latest).scaled(
-                            preview.size(), Qt.AspectRatioMode.KeepAspectRatio,
-                            Qt.TransformationMode.SmoothTransformation))
+                        last_frame = latest
+                        save_button.setEnabled(True)
+                        render_frame()
+                        now = time.monotonic()
+                        if now - last_histogram >= 0.25:
+                            render_histogram()
+                            last_histogram = now
                     elapsed = time.monotonic() - t0
                     if elapsed >= 2:
                         info.setText(f"Received FPS: {count/elapsed:.2f} | Failed buffers: {failures} | Frames: {total}")
