@@ -3,18 +3,16 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 import pefile
 
 ROOT = Path(__file__).resolve().parent
 BIN = Path(os.environ.get("ARAVIS_BIN", r"C:\msys64\ucrt64\bin"))
-STAGE = ROOT / "build" / "aravis_bundle"
 SYSTEM = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
 
-def collect():
-    if STAGE.exists():
-        shutil.rmtree(STAGE)
-    STAGE.mkdir(parents=True)
+def collect(stage):
+    stage.mkdir(parents=True)
     queue = ["libaravis-0.8-0.dll", "libglib-2.0-0.dll", "libgobject-2.0-0.dll"]
     done = set()
     while queue:
@@ -28,7 +26,7 @@ def collect():
             if (SYSTEM / name).is_file() or key.startswith(("api-ms-win-", "ext-ms-win-")):
                 continue
             raise FileNotFoundError(f"Unresolved native dependency: {name}")
-        shutil.copy2(path, STAGE / path.name)
+        shutil.copy2(path, stage / path.name)
         print(f"Bundled: {path.name}", flush=True)
         pe = pefile.PE(str(path), fast_load=True)
         try:
@@ -44,13 +42,20 @@ def collect():
 def main():
     if sys.platform != "win32" or sys.maxsize <= 2**32:
         raise RuntimeError("Run using 64-bit Windows Python.")
-    collect()
-    # Bundle the native DLL set together, isolated from Python/Qt DLLs.
-    args = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean",
-            "--onedir", "--windowed", "--name", "ImperxViewer",
-            "--exclude-module", "PyQt5", "--exclude-module", "PyQt6",
-            "--add-data", f"{STAGE};aravis", str(ROOT / "main.py")]
-    subprocess.run(args, cwd=ROOT, check=True)
+    # Use a unique local temporary directory, outside the OneDrive project.
+    # A previous locked staging folder no longer prevents a new build.
+    with tempfile.TemporaryDirectory(prefix="ImperxViewer-build-", ignore_cleanup_errors=True) as temp:
+        work = Path(temp)
+        stage = work / "aravis_bundle"
+        collect(stage)
+        args = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean",
+                "--onedir", "--windowed", "--name", "ImperxViewer",
+                "--exclude-module", "PyQt5", "--exclude-module", "PyQt6",
+                "--workpath", str(work / "pyinstaller"),
+                "--specpath", str(work),
+                "--distpath", str(ROOT / "dist"),
+                "--add-data", f"{stage};aravis", str(ROOT / "main.py")]
+        subprocess.run(args, cwd=work, check=True)
     print("Application built: dist/ImperxViewer/ImperxViewer.exe")
 
 if __name__ == "__main__":
