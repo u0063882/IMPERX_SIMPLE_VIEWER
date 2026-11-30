@@ -5,7 +5,7 @@
 [Setup]
 AppId=ImperxSimpleViewer
 AppName=Imperx Viewer
-AppVersion=1.0
+AppVersion=1.0.1
 DefaultDirName={autopf}\ImperxViewer
 DefaultGroupName=Imperx Viewer
 OutputDir=installer
