@@ -1,4 +1,4 @@
-"""Aravis 0.8 / Windows PySide6 viewer v0.3 (Mono8 only).
+"""Aravis 0.8 / Windows PySide6 viewer v0.4 (Mono8 only).
 Run from VS Code with camera_viewer interpreter. Q/Escape closes preview.
 No camera settings are saved to nonvolatile memory.
 """
@@ -9,7 +9,7 @@ import time
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QImage, QPixmap, QShortcut, QKeySequence
-from PySide6.QtWidgets import QApplication, QWidget, QLabel, QPushButton, QVBoxLayout, QHBoxLayout, QSizePolicy
+from PySide6.QtWidgets import QApplication, QWidget, QLabel, QPushButton, QVBoxLayout, QHBoxLayout, QSizePolicy, QSlider, QSpinBox, QGroupBox, QFormLayout, QCheckBox
 
 BIN = Path(os.environ.get("ARAVIS_BIN", r"C:\msys64\ucrt64\bin"))
 CAMERA = b"Imperx, inc.-GEV_B1620M-440433"
@@ -50,6 +50,11 @@ def main():
         packet = bind(arv, "arv_camera_gv_set_packet_size", None, P, I, E)
         set_string = bind(arv, "arv_camera_set_string", None, P, S, S, E)
         get_string = bind(arv, "arv_camera_get_string", S, P, S, E)
+        get_int = bind(arv, "arv_camera_get_integer", C.c_int64, P, S, E)
+        set_int = bind(arv, "arv_camera_set_integer", None, P, S, C.c_int64, E)
+        int_bounds = bind(arv, "arv_camera_get_integer_bounds", None, P, S, C.POINTER(C.c_int64), C.POINTER(C.c_int64), E)
+        get_bool = bind(arv, "arv_camera_get_boolean", I, P, S, E)
+        set_bool = bind(arv, "arv_camera_set_boolean", None, P, S, I, E)
         payload = bind(arv, "arv_camera_get_payload", U, P, E)
         create = bind(arv, "arv_camera_create_stream", P, P, P, P, E)
         allocate = bind(arv, "arv_buffer_new_allocate", P, C.c_size_t)
@@ -87,7 +92,7 @@ def main():
             print("Acquisition started. Q/Escape to stop.", flush=True)
             app = QApplication.instance() or QApplication([])
             window = QWidget()
-            window.setWindowTitle("Imperx Simple Viewer v0.3")
+            window.setWindowTitle("Imperx Simple Viewer v0.4")
             window.resize(1050, 850)
             preview = QLabel("Waiting for image...")
             preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -105,6 +110,95 @@ def main():
             layout.addWidget(preview, 1)
             layout.addWidget(info)
             layout.addLayout(buttons)
+            controls = QGroupBox("Manual camera controls")
+            form = QFormLayout(controls)
+            layout.insertWidget(1, controls)
+            feedback = QLabel("")
+            feedback.setWordWrap(True)
+            form.addRow(feedback)
+            entries = {}
+            def refresh():
+                for feature, (slider, spin) in entries.items():
+                    try:
+                        lo, hi = C.c_int64(), C.c_int64()
+                        checked(int_bounds, cam, feature, C.byref(lo), C.byref(hi))
+                        value = checked(get_int, cam, feature)
+                        low = max(-2147483648, lo.value)
+                        high = min(2147483647, hi.value)
+                        if high < low or not low <= value <= high:
+                            raise ValueError("Invalid or unsupported integer range")
+                        for widget in (slider, spin):
+                            widget.blockSignals(True)
+                            widget.setRange(low, high)
+                            widget.setValue(value)
+                            widget.blockSignals(False)
+                            widget.setEnabled(True)
+                    except Exception as exc:
+                        slider.setEnabled(False)
+                        spin.setEnabled(False)
+                        print(f"{feature.decode()}: {exc}", flush=True)
+                for feature, box in switches.items():
+                    try:
+                        box.blockSignals(True)
+                        box.setChecked(bool(checked(get_bool, cam, feature)))
+                        box.setEnabled(True)
+                    except Exception as exc:
+                        box.setEnabled(False)
+                        print(exc, flush=True)
+                    finally:
+                        box.blockSignals(False)
+                try:
+                    vals = [f"{key.decode()}: {checked(get_int, cam, key)}"
+                            for key in (b"CurrentExposure", b"MaxExposure", b"CurrentFrameRate")]
+                    readback.setText(" | ".join(vals))
+                except Exception as exc:
+                    readback.setText(str(exc))
+
+            def apply_integer(feature, value):
+                try:
+                    checked(set_int, cam, feature, value)
+                    actual = checked(get_int, cam, feature)
+                    feedback.setText(f"{feature.decode()} = {actual}")
+                except Exception as exc:
+                    feedback.setText(str(exc) + " (try stopping acquisition first)")
+                refresh()
+
+            for feature, label in ((b"ExposureTimeRaw", "Exposure (raw)"),
+                                   (b"GainRaw", "Gain (raw)"),
+                                   (b"ProgFrameTimeAbs", "Frame period (camera units)")):
+                slider = QSlider(Qt.Orientation.Horizontal)
+                spin = QSpinBox()
+                spin.setKeyboardTracking(False)
+                row = QHBoxLayout()
+                row.addWidget(slider, 1)
+                row.addWidget(spin)
+                form.addRow(label, row)
+                entries[feature] = (slider, spin)
+                slider.valueChanged.connect(spin.setValue)
+                slider.sliderReleased.connect(lambda f=feature, s=slider: apply_integer(f, s.value()))
+                # Numerical edits commit on Enter or loss of focus.
+                spin.editingFinished.connect(lambda f=feature, s=spin: apply_integer(f, s.value()))
+                spin.valueChanged.connect(slider.setValue)
+            switches = {}
+            for feature, label in ((b"ProgFrameTimeEnable", "Enable programmable frame period"),):
+                box = QCheckBox(label)
+                switches[feature] = box
+                form.addRow(box)
+                def apply_switch(value, f=feature):
+                    try:
+                        checked(set_bool, cam, f, int(value))
+                        feedback.setText(f"{f.decode()} = {value}")
+                    except Exception as exc:
+                        feedback.setText(str(exc) + " (try stopping acquisition first)")
+                    refresh()
+                box.toggled.connect(apply_switch)
+            readback = QLabel("")
+            readback.setWordWrap(True)
+            form.addRow("Camera readback", readback)
+            refresh_button = QPushButton("Refresh settings")
+            refresh_button.clicked.connect(refresh)
+            form.addRow(refresh_button)
+            refresh()
             timer = QTimer(window)
             t0 = time.monotonic()
             count = failures = total = 0
