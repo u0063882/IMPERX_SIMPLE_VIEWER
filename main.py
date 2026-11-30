@@ -1,4 +1,4 @@
-"""Aravis 0.8 / Windows PySide6 viewer v1.0 (Mono12 preferred, Mono8 fallback).
+"""Aravis 0.8 / Windows PySide6 viewer v1.0.1 (Mono12 preferred, Mono8 fallback).
 Run from VS Code with camera_viewer interpreter. Q/Escape closes preview.
 No camera settings are saved to nonvolatile memory.
 """
@@ -16,7 +16,7 @@ import tifffile
 
 from PySide6.QtCore import Qt, QTimer, QStandardPaths, QSettings, Signal
 from PySide6.QtGui import QImage, QPixmap, QShortcut, QKeySequence, QPainter, QColor
-from PySide6.QtWidgets import QApplication, QWidget, QLabel, QPushButton, QVBoxLayout, QHBoxLayout, QSizePolicy, QSlider, QSpinBox, QGroupBox, QFormLayout, QCheckBox, QFileDialog, QMessageBox, QLineEdit, QComboBox, QInputDialog
+from PySide6.QtWidgets import QApplication, QWidget, QLabel, QPushButton, QVBoxLayout, QHBoxLayout, QSizePolicy, QSlider, QSpinBox, QGroupBox, QFormLayout, QCheckBox, QFileDialog, QMessageBox, QLineEdit, QComboBox, QInputDialog, QScrollArea, QSplitter, QGridLayout
 
 BIN = (Path(sys._MEIPASS) / "aravis" if getattr(sys, "frozen", False)
        else Path(os.environ.get("ARAVIS_BIN", r"C:\msys64\ucrt64\bin")))
@@ -176,11 +176,14 @@ def main():
             started = True
             print("Acquisition started. Q/Escape to stop.", flush=True)
             window = QWidget()
-            window.setWindowTitle("Imperx Simple Viewer v1.0")
-            window.resize(1050, 850)
+            window.setWindowTitle("Imperx Simple Viewer v1.0.1")
+            screen = app.primaryScreen().availableGeometry()
+            window.resize(min(1200, screen.width()), min(800, screen.height()))
             preview = ResizableLabel("Waiting for image...")
             preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            preview.setMinimumSize(320, 240)
+            preview.setMinimumSize(120, 90)
+            preview.setStyleSheet('background: #20252b; color: white;')
+            preview.setMargin(0)
             preview.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
             info = QLabel("Acquisition started")
             start_button = QPushButton("Start")
@@ -191,18 +194,37 @@ def main():
             save_button = QPushButton("Save image")
             save_button.setEnabled(False)
             start_button.setEnabled(False)
-            buttons = QHBoxLayout()
-            for button in (start_button, stop_button, save_button, reconnect_button, close_button):
-                buttons.addWidget(button)
+            buttons = QGridLayout()
+            for i, button in enumerate((start_button, stop_button, save_button, reconnect_button, close_button)):
+                buttons.addWidget(button, i // 2, i % 2)
             layout = QVBoxLayout(window)
             connection_status = QLabel(f"Connected: {camera_name}")
+            connection_status.setWordWrap(True)
+            info.setWordWrap(True)
             layout.addWidget(connection_status)
-            layout.addWidget(preview, 1)
+            splitter = QSplitter(Qt.Orientation.Horizontal)
+            splitter.setChildrenCollapsible(False)
+            layout.addWidget(splitter, 1)
+            splitter.addWidget(preview)
+
+            # Keep controls independent of the image area. On short screens,
+            # only the controls scroll; the live image remains visible.
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+            scroll.setMinimumWidth(270)
+            panel = QWidget()
+            panel_layout = QVBoxLayout(panel)
+            panel_layout.setContentsMargins(6, 6, 6, 6)
+            scroll.setWidget(panel)
+            splitter.addWidget(scroll)
+            splitter.setStretchFactor(0, 1)
+            splitter.setStretchFactor(1, 0)
+            splitter.setSizes([max(120, window.width() - 350), 350])
             layout.addWidget(info)
-            layout.addLayout(buttons)
             controls = QGroupBox("Exposure")
             form = QFormLayout(controls)
-            layout.insertWidget(1, controls)
+            panel_layout.addWidget(controls)
             slider = QSlider(Qt.Orientation.Horizontal)
             slider.setRange(1, 100)
             spin = QSpinBox()
@@ -224,7 +246,7 @@ def main():
             last_frame = None
             quality = QGroupBox("Image quality")
             quality_layout = QVBoxLayout(quality)
-            layout.insertWidget(1, quality)
+            panel_layout.addWidget(quality)
             histogram = ResizableLabel()
             histogram.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
             histogram.setMinimumHeight(100)
@@ -239,6 +261,8 @@ def main():
 
             def render_frame():
                 if last_frame is None:
+                    return
+                if preview.contentsRect().isEmpty():
                     return
                 h, w = last_frame.shape
                 display = (last_frame.astype(np.uint32) * 255 // full_scale).astype(np.uint8)
@@ -257,7 +281,9 @@ def main():
                     return
                 counts = np.bincount((last_frame.astype(np.uint32) * 255 // full_scale).ravel(), minlength=256)
                 saturation.setText(f"Saturated pixels ({full_scale}): {100*np.count_nonzero(last_frame == full_scale)/last_frame.size:.2f}%")
-                w, h = max(320, histogram.width()), 100
+                w, h = max(1, histogram.contentsRect().width()), 100
+                if w < 80:
+                    return
                 canvas = QPixmap(w, h)
                 canvas.fill(QColor("#20252b"))
                 painter = QPainter(canvas)
@@ -300,7 +326,7 @@ def main():
             save_folder = remembered if remembered.is_dir() else default_folder
             save_group = QGroupBox("Image saving")
             save_form = QFormLayout(save_group)
-            layout.insertWidget(layout.count()-1, save_group)
+            panel_layout.addWidget(save_group)
             folder_label = QLineEdit(str(save_folder))
             folder_label.setReadOnly(True)
             browse = QPushButton("Browse...")
@@ -317,6 +343,15 @@ def main():
             save_status = QLabel("Existing images are never overwritten.")
             save_status.setWordWrap(True)
             save_form.addRow(save_status)
+
+            panel_layout.addLayout(buttons)
+            panel_layout.addStretch(1)
+            for form_layout in (form, save_form):
+                form_layout.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
+                form_layout.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+            highlight.setText("Highlight saturation in red")
+            folder_label.setMinimumWidth(0)
+            folder_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
 
             def choose_folder():
                 nonlocal save_folder
@@ -670,7 +705,7 @@ if __name__ == "__main__":
     LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(filename=str(LOG_PATH), level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s", encoding="utf-8")
-    logging.info("Viewer v1.0 startup; DLL directory: %s", BIN)
+    logging.info("Viewer v1.0.1 startup; DLL directory: %s", BIN)
     if sys.stdout is None or sys.stderr is None:
         class LogStream:
             def write(self, text):
