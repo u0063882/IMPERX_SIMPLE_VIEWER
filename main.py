@@ -1,4 +1,4 @@
-"""Aravis 0.8 / Windows PySide6 viewer v0.9.1 (Mono12 preferred, Mono8 fallback).
+"""Aravis 0.8 / Windows PySide6 viewer v1.0 (Mono12 preferred, Mono8 fallback).
 Run from VS Code with camera_viewer interpreter. Q/Escape closes preview.
 No camera settings are saved to nonvolatile memory.
 """
@@ -14,7 +14,7 @@ from datetime import datetime
 import numpy as np
 import tifffile
 
-from PySide6.QtCore import Qt, QTimer, QStandardPaths, QSettings
+from PySide6.QtCore import Qt, QTimer, QStandardPaths, QSettings, Signal
 from PySide6.QtGui import QImage, QPixmap, QShortcut, QKeySequence, QPainter, QColor
 from PySide6.QtWidgets import QApplication, QWidget, QLabel, QPushButton, QVBoxLayout, QHBoxLayout, QSizePolicy, QSlider, QSpinBox, QGroupBox, QFormLayout, QCheckBox, QFileDialog, QMessageBox, QLineEdit, QComboBox, QInputDialog
 
@@ -26,6 +26,15 @@ I = C.c_int
 U = C.c_uint
 S = C.c_char_p
 E = C.POINTER(P)
+
+class ResizableLabel(QLabel):
+    """Notify the viewer when the available display area changes."""
+    resized = Signal()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.resized.emit()
+
 
 class GError(C.Structure):
     _fields_ = [("domain", U), ("code", I), ("message", S)]
@@ -167,9 +176,9 @@ def main():
             started = True
             print("Acquisition started. Q/Escape to stop.", flush=True)
             window = QWidget()
-            window.setWindowTitle("Imperx Simple Viewer v0.9.1")
+            window.setWindowTitle("Imperx Simple Viewer v1.0")
             window.resize(1050, 850)
-            preview = QLabel("Waiting for image...")
+            preview = ResizableLabel("Waiting for image...")
             preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
             preview.setMinimumSize(320, 240)
             preview.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
@@ -216,7 +225,8 @@ def main():
             quality = QGroupBox("Image quality")
             quality_layout = QVBoxLayout(quality)
             layout.insertWidget(1, quality)
-            histogram = QLabel()
+            histogram = ResizableLabel()
+            histogram.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
             histogram.setMinimumHeight(100)
             histogram.setMaximumHeight(100)
             quality_layout.addWidget(histogram)
@@ -239,7 +249,7 @@ def main():
                 else:
                     image = QImage(display.tobytes(), w, h, w, QImage.Format.Format_Grayscale8).copy()
                 preview.setPixmap(QPixmap.fromImage(image).scaled(
-                    preview.size(), Qt.AspectRatioMode.KeepAspectRatio,
+                    preview.contentsRect().size(), Qt.AspectRatioMode.KeepAspectRatio,
                     Qt.TransformationMode.SmoothTransformation))
 
             def render_histogram():
@@ -268,6 +278,20 @@ def main():
                 finally:
                     painter.end()
                 histogram.setPixmap(canvas)
+
+            # Refresh even when acquisition is stopped. Debounce interactive
+            # resizing and maximize/restore to avoid repeated expensive renders.
+            resize_timer = QTimer(window)
+            resize_timer.setSingleShot(True)
+            resize_timer.setInterval(60)
+
+            def refresh_display_size():
+                render_frame()
+                render_histogram()
+
+            resize_timer.timeout.connect(refresh_display_size)
+            preview.resized.connect(lambda: resize_timer.start())
+            histogram.resized.connect(lambda: resize_timer.start())
 
             settings = QSettings("ImperxSimpleViewer", "Viewer")
             downloads = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation)
@@ -623,6 +647,7 @@ def main():
             timer.stop()
             pending.stop()
             read_timer.stop()
+            resize_timer.stop()
             window.deleteLater()
             app.processEvents()
             return reconnect_requested
@@ -645,7 +670,7 @@ if __name__ == "__main__":
     LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(filename=str(LOG_PATH), level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s", encoding="utf-8")
-    logging.info("Viewer v0.9.1 startup; DLL directory: %s", BIN)
+    logging.info("Viewer v1.0 startup; DLL directory: %s", BIN)
     if sys.stdout is None or sys.stderr is None:
         class LogStream:
             def write(self, text):
