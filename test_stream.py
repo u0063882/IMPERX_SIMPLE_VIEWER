@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import time
 import traceback
+import faulthandler
+import argparse
 
 import cv2
 import numpy as np
@@ -15,6 +17,11 @@ CTI = Path(r"C:\Program Files\JAI\SDK\bin\JaiGevTL.cti")
 SERIAL = "440433"
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--index", type=int, default=None, help="Override discovery index")
+    args = parser.parse_args()
+    faulthandler.enable()
+    faulthandler.dump_traceback_later(20, repeat=True)
     dll_dir = os.add_dll_directory(str(CTI.parent))
     h = Harvester()
     ia = None
@@ -26,6 +33,10 @@ def main():
                       if str(d.serial_number) == SERIAL]
         if not candidates:
             raise RuntimeError("Imperx camera not found.")
+        if args.index is not None:
+            if args.index not in candidates:
+                raise RuntimeError(f"Index {args.index} not in camera candidates {candidates}")
+            candidates = [args.index]
         # Try duplicate transport entries independently.
         for index in candidates:
             try:
@@ -47,19 +58,17 @@ def main():
                 print(f"{name}: {node.value}", flush=True)
             except Exception:
                 pass
-        # Configure continuous free-running acquisition, when writable.
-        for name, value in (("AcquisitionMode", "Continuous"),
-                            ("TriggerMode", "Off")):
-            try:
-                getattr(nodes, name).value = value
-            except Exception as exc:
-                print(f"Could not set {name}: {exc}", flush=True)
+        # Existing settings are already continuous and trigger off.
+        # Avoid any camera writes before starting acquisition.
+        print("Calling ia.start() ...", flush=True)
         ia.start()
+        print("ia.start() returned", flush=True)
         started = True
         print("Streaming. Press Q or Escape to quit.", flush=True)
         t0 = time.monotonic()
         count = 0
         cv2.namedWindow("Imperx live test", cv2.WINDOW_NORMAL)
+        print("Waiting for first frame ...", flush=True)
         while True:
             buffer = ia.try_fetch(timeout=2.0)
             if buffer is None:
@@ -103,6 +112,7 @@ def main():
             finally:
                 cv2.destroyAllWindows()
                 dll_dir.close()
+                faulthandler.cancel_dump_traceback_later()
 
 if __name__ == "__main__":
     main()
