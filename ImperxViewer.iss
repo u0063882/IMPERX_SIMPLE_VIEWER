@@ -5,7 +5,7 @@
 [Setup]
 AppId=ImperxSimpleViewer
 AppName=Imperx Viewer
-AppVersion=0.9.1
+AppVersion=1.0
 DefaultDirName={autopf}\ImperxViewer
 DefaultGroupName=Imperx Viewer
 OutputDir=installer
@@ -21,11 +21,14 @@ CloseApplications=yes
 [Files]
 Source: "{#AppSource}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
+Source: "User_manual.html"; DestDir: "{app}"; Flags: ignoreversion
+
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"
 
 [Icons]
 Name: "{group}\Imperx Viewer"; Filename: "{app}\ImperxViewer.exe"
+Name: "{group}\User manual"; Filename: "{app}\User_manual.html"
 Name: "{autodesktop}\Imperx Viewer"; Filename: "{app}\ImperxViewer.exe"; Tasks: desktopicon
 
 [Code]
