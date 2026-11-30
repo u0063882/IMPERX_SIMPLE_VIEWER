@@ -1,4 +1,4 @@
-"""Aravis 0.8 / Windows PySide6 viewer v0.4 (Mono8 only).
+"""Aravis 0.8 / Windows PySide6 viewer v0.5 (Mono8 only).
 Run from VS Code with camera_viewer interpreter. Q/Escape closes preview.
 No camera settings are saved to nonvolatile memory.
 """
@@ -92,7 +92,7 @@ def main():
             print("Acquisition started. Q/Escape to stop.", flush=True)
             app = QApplication.instance() or QApplication([])
             window = QWidget()
-            window.setWindowTitle("Imperx Simple Viewer v0.4")
+            window.setWindowTitle("Imperx Simple Viewer v0.5")
             window.resize(1050, 850)
             preview = QLabel("Waiting for image...")
             preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -110,95 +110,143 @@ def main():
             layout.addWidget(preview, 1)
             layout.addWidget(info)
             layout.addLayout(buttons)
-            controls = QGroupBox("Manual camera controls")
+            controls = QGroupBox("Exposure")
             form = QFormLayout(controls)
             layout.insertWidget(1, controls)
+            slider = QSlider(Qt.Orientation.Horizontal)
+            slider.setRange(1, 100)
+            spin = QSpinBox()
+            spin.setRange(1, 100)
+            spin.setSuffix(" ms")
+            spin.setKeyboardTracking(False)
+            row = QHBoxLayout()
+            row.addWidget(slider, 1)
+            row.addWidget(spin)
+            form.addRow("Exposure time", row)
+            actual_label = QLabel("Actual exposure: reading...")
             feedback = QLabel("")
             feedback.setWordWrap(True)
+            form.addRow(actual_label)
             form.addRow(feedback)
-            entries = {}
-            def refresh():
-                for feature, (slider, spin) in entries.items():
-                    try:
-                        lo, hi = C.c_int64(), C.c_int64()
-                        checked(int_bounds, cam, feature, C.byref(lo), C.byref(hi))
-                        value = checked(get_int, cam, feature)
-                        low = max(-2147483648, lo.value)
-                        high = min(2147483647, hi.value)
-                        if high < low or not low <= value <= high:
-                            raise ValueError("Invalid or unsupported integer range")
-                        for widget in (slider, spin):
-                            widget.blockSignals(True)
-                            widget.setRange(low, high)
-                            widget.setValue(value)
-                            widget.blockSignals(False)
-                            widget.setEnabled(True)
-                    except Exception as exc:
-                        slider.setEnabled(False)
-                        spin.setEnabled(False)
-                        print(f"{feature.decode()}: {exc}", flush=True)
-                for feature, box in switches.items():
-                    try:
-                        box.blockSignals(True)
-                        box.setChecked(bool(checked(get_bool, cam, feature)))
-                        box.setEnabled(True)
-                    except Exception as exc:
-                        box.setEnabled(False)
-                        print(exc, flush=True)
-                    finally:
-                        box.blockSignals(False)
-                try:
-                    vals = [f"{key.decode()}: {checked(get_int, cam, key)}"
-                            for key in (b"CurrentExposure", b"MaxExposure", b"CurrentFrameRate")]
-                    readback.setText(" | ".join(vals))
-                except Exception as exc:
-                    readback.setText(str(exc))
+            pending = QTimer(window)
+            pending.setSingleShot(True)
+            pending.setInterval(180)
 
-            def apply_integer(feature, value):
-                try:
-                    checked(set_int, cam, feature, value)
-                    actual = checked(get_int, cam, feature)
-                    feedback.setText(f"{feature.decode()} = {actual}")
-                except Exception as exc:
-                    feedback.setText(str(exc) + " (try stopping acquisition first)")
-                refresh()
+            def read(feature):
+                return checked(get_int, cam, feature)
 
-            for feature, label in ((b"ExposureTimeRaw", "Exposure (raw)"),
-                                   (b"GainRaw", "Gain (raw)"),
-                                   (b"ProgFrameTimeAbs", "Frame period (camera units)")):
-                slider = QSlider(Qt.Orientation.Horizontal)
-                spin = QSpinBox()
-                spin.setKeyboardTracking(False)
-                row = QHBoxLayout()
-                row.addWidget(slider, 1)
-                row.addWidget(spin)
-                form.addRow(label, row)
-                entries[feature] = (slider, spin)
-                slider.valueChanged.connect(spin.setValue)
-                slider.sliderReleased.connect(lambda f=feature, s=slider: apply_integer(f, s.value()))
-                # Numerical edits commit on Enter or loss of focus.
-                spin.editingFinished.connect(lambda f=feature, s=spin: apply_integer(f, s.value()))
-                spin.valueChanged.connect(slider.setValue)
-            switches = {}
-            for feature, label in ((b"ProgFrameTimeEnable", "Enable programmable frame period"),):
-                box = QCheckBox(label)
-                switches[feature] = box
-                form.addRow(box)
-                def apply_switch(value, f=feature):
-                    try:
-                        checked(set_bool, cam, f, int(value))
-                        feedback.setText(f"{f.decode()} = {value}")
-                    except Exception as exc:
-                        feedback.setText(str(exc) + " (try stopping acquisition first)")
-                    refresh()
-                box.toggled.connect(apply_switch)
-            readback = QLabel("")
-            readback.setWordWrap(True)
-            form.addRow("Camera readback", readback)
-            refresh_button = QPushButton("Refresh settings")
-            refresh_button.clicked.connect(refresh)
-            form.addRow(refresh_button)
-            refresh()
+            def write(feature, value):
+                checked(set_int, cam, feature, int(value))
+
+            def bounds(feature):
+                lo, hi = C.c_int64(), C.c_int64()
+                checked(int_bounds, cam, feature, C.byref(lo), C.byref(hi))
+                return lo.value, hi.value
+
+            def refresh_actual():
+                try:
+                    actual = read(b"CurrentExposure")
+                    actual_label.setText(f"Actual exposure: {actual/1000:.2f} ms")
+                except Exception as exc:
+                    actual_label.setText(f"Exposure readback unavailable: {exc}")
+
+            def drain():
+                for _ in range(50):
+                    buf = pop(stream, 1)
+                    if not buf:
+                        break
+                    push(stream, buf)
+
+            def configure_exposure(target):
+                # BOBCAT exposure and frame period are in microseconds.
+                if checked(get_bool, cam, b"AecEnable"):
+                    checked(set_bool, cam, b"AecEnable", 0)
+                if checked(get_string, cam, b"ExposureMode") != b"Timed":
+                    checked(set_string, cam, b"ExposureMode", b"Timed")
+                # Restore natural frame timing for short exposures when possible.
+                # Lower exposure before shortening an existing frame period.
+                lo, hi = bounds(b"ExposureTimeRaw")
+                if lo <= target <= hi and target <= read(b"MaxExposure"):
+                    write(b"ExposureTimeRaw", target)
+                if checked(get_bool, cam, b"ProgFrameTimeEnable"):
+                    checked(set_bool, cam, b"ProgFrameTimeEnable", 0)
+                limit = min(bounds(b"ExposureTimeRaw")[1], read(b"MaxExposure"))
+                if target > limit:
+                    # Add headroom for the shutter/frame timing overhead.
+                    if checked(get_bool, cam, b"ConstantFrameRate"):
+                        checked(set_bool, cam, b"ConstantFrameRate", 0)
+                    checked(set_bool, cam, b"ProgFrameTimeEnable", 1)
+                    lo, hi = bounds(b"ProgFrameTimeAbs")
+                    period = max(lo, target + 5000)
+                    for _ in range(5):
+                        if period > hi:
+                            raise RuntimeError("Requested exposure exceeds camera frame-period limit")
+                        write(b"ProgFrameTimeAbs", period)
+                        limit = min(bounds(b"ExposureTimeRaw")[1], read(b"MaxExposure"))
+                        if target <= limit:
+                            break
+                        period += max(5000, target - limit + 1000)
+                    else:
+                        raise RuntimeError(f"Camera exposure limit remains {limit/1000:.2f} ms")
+                lo, hi = bounds(b"ExposureTimeRaw")
+                if not lo <= target <= hi:
+                    raise RuntimeError(f"Camera exposure bounds: {lo/1000:.2f}–{hi/1000:.2f} ms")
+                write(b"ExposureTimeRaw", target)
+                return read(b"ExposureTimeRaw")
+
+            def apply_exposure():
+                nonlocal started, t0, count, failures
+                target = spin.value() * 1000
+                was_running = started
+                timer.stop()
+                try:
+                    # Stop/restart internally because legacy timing registers
+                    # may be locked during acquisition.
+                    if was_running:
+                        checked(stop, cam)
+                        started = False
+                        drain()
+                    actual = configure_exposure(target)
+                    feedback.setText(f"Requested {target/1000:g} ms; register {actual/1000:.2f} ms")
+                    print(f"Exposure requested={target} us, register={actual} us, max={read(b'MaxExposure')} us", flush=True)
+                except Exception as exc:
+                    feedback.setText(f"Exposure change failed: {exc}")
+                    print(feedback.text(), flush=True)
+                finally:
+                    if was_running:
+                        try:
+                            if not started:
+                                drain()
+                                checked(start, cam)
+                                started = True
+                            count = failures = 0
+                            t0 = time.monotonic()
+                            timer.start(20)
+                        except Exception as exc:
+                            feedback.setText(f"Could not restart: {exc}")
+                            start_button.setEnabled(True)
+                            stop_button.setEnabled(False)
+                    refresh_actual()
+
+            def change(value, other):
+                other.blockSignals(True)
+                other.setValue(value)
+                other.blockSignals(False)
+                pending.start()
+
+            try:
+                initial = max(1, min(100, round(read(b"CurrentExposure") / 1000)))
+            except Exception:
+                initial = 10
+            slider.setValue(initial)
+            spin.setValue(initial)
+            slider.valueChanged.connect(lambda value: change(value, spin))
+            spin.valueChanged.connect(lambda value: change(value, slider))
+            pending.timeout.connect(apply_exposure)
+            read_timer = QTimer(window)
+            read_timer.timeout.connect(refresh_actual)
+            read_timer.start(500)
+            refresh_actual()
             timer = QTimer(window)
             t0 = time.monotonic()
             count = failures = total = 0
@@ -284,6 +332,8 @@ def main():
             for shortcut in shortcuts:
                 shortcut.activated.connect(window.close)
             app.aboutToQuit.connect(timer.stop)
+            app.aboutToQuit.connect(pending.stop)
+            app.aboutToQuit.connect(read_timer.stop)
             window.show()
             timer.start(20)
             app.exec()
