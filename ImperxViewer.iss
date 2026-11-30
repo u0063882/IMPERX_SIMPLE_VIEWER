@@ -1,7 +1,11 @@
+#ifndef AppSource
+  #error AppSource must be supplied by build_installer.bat
+#endif
+
 [Setup]
 AppId=ImperxSimpleViewer
 AppName=Imperx Viewer
-AppVersion=0.9
+AppVersion=0.9.1
 DefaultDirName={autopf}\ImperxViewer
 DefaultGroupName=Imperx Viewer
 OutputDir=installer
@@ -15,7 +19,7 @@ UninstallDisplayIcon={app}\ImperxViewer.exe
 CloseApplications=yes
 
 [Files]
-Source: "dist\ImperxViewer\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#AppSource}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"
