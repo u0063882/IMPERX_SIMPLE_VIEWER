@@ -1,9 +1,10 @@
-"""Aravis 0.8 / Windows PySide6 viewer v0.8 (Mono12 preferred, Mono8 fallback).
+"""Aravis 0.8 / Windows PySide6 viewer v0.9 (Mono12 preferred, Mono8 fallback).
 Run from VS Code with camera_viewer interpreter. Q/Escape closes preview.
 No camera settings are saved to nonvolatile memory.
 """
 import ctypes as C
 import os
+import sys
 from pathlib import Path
 import time
 import io
@@ -16,7 +17,8 @@ from PySide6.QtCore import Qt, QTimer, QStandardPaths, QSettings
 from PySide6.QtGui import QImage, QPixmap, QShortcut, QKeySequence, QPainter, QColor
 from PySide6.QtWidgets import QApplication, QWidget, QLabel, QPushButton, QVBoxLayout, QHBoxLayout, QSizePolicy, QSlider, QSpinBox, QGroupBox, QFormLayout, QCheckBox, QFileDialog, QMessageBox, QLineEdit, QComboBox
 
-BIN = Path(os.environ.get("ARAVIS_BIN", r"C:\msys64\ucrt64\bin"))
+BIN = (Path(sys._MEIPASS) / "aravis" if getattr(sys, "frozen", False)
+       else Path(os.environ.get("ARAVIS_BIN", r"C:\msys64\ucrt64\bin")))
 CAMERA = b"Imperx, inc.-GEV_B1620M-440433"
 P = C.c_void_p
 I = C.c_int
@@ -118,7 +120,7 @@ def main():
             print("Acquisition started. Q/Escape to stop.", flush=True)
             app = QApplication.instance() or QApplication([])
             window = QWidget()
-            window.setWindowTitle("Imperx Simple Viewer v0.8")
+            window.setWindowTitle("Imperx Simple Viewer v0.9")
             window.resize(1050, 850)
             preview = QLabel("Waiting for image...")
             preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
